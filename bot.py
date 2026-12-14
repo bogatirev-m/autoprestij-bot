@@ -7,7 +7,7 @@ from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ConversationHandler
 
 # ВСТАВЬТЕ СЮДА ВАШ АКТУАЛЬНЫЙ ТОКЕН ОТ @BotFather
-TOKEN = "8972845479:AAH1ui-YcB1-WTaC-EIjMjYZ7fgjCBHNT84" 
+TOKEN = "8972845479:AAH1ui-YcB1-WTaC-EIjMjYZ7fgjCBHNT84"
 ADMIN_IDS = [8621244180, 740869889, 8983954588]
 DB_FILE = "autoservice.db"
 
@@ -46,10 +46,18 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             car_info TEXT DEFAULT '',
             work TEXT DEFAULT '',
+            client_name TEXT DEFAULT '',
+            client_phone TEXT DEFAULT '',
             remind_at TEXT NOT NULL,
             sent INTEGER DEFAULT 0
         );
     """)
+    # Миграция для уже существующей базы: добавляем поля, если их нет
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()]
+    if 'client_name' not in cols:
+        conn.execute("ALTER TABLE reminders ADD COLUMN client_name TEXT DEFAULT ''")
+    if 'client_phone' not in cols:
+        conn.execute("ALTER TABLE reminders ADD COLUMN client_phone TEXT DEFAULT ''")
     conn.commit()
     conn.close()
 
@@ -158,6 +166,8 @@ def reminder_worker():
                 text = (
                     f"🔔 <b>Напоминание: позвонить клиенту</b>\n\n"
                     f"🚗 {r['car_info']}\n"
+                    f"👤 Клиент: <b>{r.get('client_name') or '—'}</b>\n"
+                    f"📞 Телефон: <b>{r.get('client_phone') or '—'}</b>\n"
                     f"🔧 Что делали: {r['work'] or '—'}\n\n"
                     f"Позвоните и спросите, всё ли в порядке."
                 )
@@ -257,7 +267,11 @@ async def query_process(update, context):
         await update.message.reply_text("❌ Не найдено.", reply_markup=cancel_kb)
         return QUERY
     svc = car_services(car['id'])
-    txt = f"🚗 <b>{car['brand']} {car['model']} ({car['year']})</b>\n📌 VIN: {car['vin']}\n📋 {car['plate']} ({car['plate_country']})\n\n{fmt_services(svc)}"
+    txt = f"🚗 <b>{car['brand']} {car['model']} ({car['year']})</b>\n📌 VIN: {car['vin']}\n📋 {car['plate']} ({car['plate_country']})\n"
+    # Имя и телефон клиента — только для админа
+    if is_admin(update.effective_user.id):
+        txt += f"👤 Клиент: <b>{car.get('client_name') or '—'}</b>\n📞 Телефон: <b>{car.get('client_phone') or '—'}</b>\n"
+    txt += f"\n{fmt_services(svc)}"
     kb = admin_kb if is_admin(update.effective_user.id) else main_kb
     await update.message.reply_text(txt, parse_mode="HTML", reply_markup=kb)
     return ConversationHandler.END
@@ -381,6 +395,8 @@ async def svc_select(update, context):
         return SVC_SELECT
     context.user_data['car_id'] = cid
     context.user_data['car_info'] = f"{car['brand']} {car['model']} ({car['plate']})"
+    context.user_data['client_name'] = car.get('client_name') or '—'
+    context.user_data['client_phone'] = car.get('client_phone') or '—'
     await update.message.reply_text(f"🚗 {car['brand']} {car['model']}\n\nДата (ДД.ММ.ГГГГ):")
     return SVC_DATE
 
@@ -448,8 +464,10 @@ async def svc_details(update, context):
         if remind_days and remind_days > 0:
             remind_dt = datetime.now() + timedelta(days=remind_days)
             cur.execute(
-                "INSERT INTO reminders (car_info, work, remind_at, sent) VALUES (?,?,?,0)",
+                "INSERT INTO reminders (car_info, work, client_name, client_phone, remind_at, sent) VALUES (?,?,?,?,?,0)",
                 (context.user_data['car_info'], fields.get('work',''),
+                 context.user_data.get('client_name', '—'),
+                 context.user_data.get('client_phone', '—'),
                  remind_dt.strftime("%Y-%m-%d %H:%M:%S"))
             )
             remind_text = f"\n⏰ Напоминание через {format_remind_time(remind_days)}"
