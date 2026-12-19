@@ -52,7 +52,6 @@ def init_db():
             sent INTEGER DEFAULT 0
         );
     """)
-    # Миграция для уже существующей базы: добавляем поля, если их нет
     cols = [r[1] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()]
     if 'client_name' not in cols:
         conn.execute("ALTER TABLE reminders ADD COLUMN client_name TEXT DEFAULT ''")
@@ -72,6 +71,7 @@ main_kb = ReplyKeyboardMarkup([
 admin_kb = ReplyKeyboardMarkup([
     ["➕ Добавить автомобиль", "🔧 Добавить обслуживание"],
     ["📋 Все автомобили", "🔍 Найти авто"],
+    ["✏️ Редактировать обслуживание"],
     ["🗑 Удалить автомобиль"],
     ["💾 Экспорт базы"],
     ["❌ Выйти из админки"]
@@ -82,7 +82,7 @@ cancel_kb = ReplyKeyboardMarkup([["❌ Отмена"]], resize_keyboard=True)
 # ===================== СОСТОЯНИЯ =====================
 (QUERY, CAR_VIN, CAR_PLATE, CAR_BRAND, CAR_MODEL, CAR_YEAR,
  CAR_NAME, CAR_PHONE, SVC_SELECT, SVC_DATE, SVC_MILEAGE, SVC_DETAILS,
- DEL_CAR) = range(13)
+ DEL_CAR, EDIT_SELECT_CAR, EDIT_SELECT_SVC, EDIT_ACTION, EDIT_FIELD) = range(17)
 
 # ===================== ФУНКЦИИ =====================
 def is_admin(uid): return uid in ADMIN_IDS
@@ -123,6 +123,14 @@ def car_by_id(cid):
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("SELECT * FROM cars WHERE id=?", (cid,))
+    row = cur.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+def service_by_id(sid):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM services WHERE id=?", (sid,))
     row = cur.fetchone()
     conn.close()
     return dict(row) if row else None
@@ -269,7 +277,6 @@ async def query_process(update, context):
         return QUERY
     svc = car_services(car['id'])
     txt = f"🚗 <b>{car['brand']} {car['model']} ({car['year']})</b>\n📌 VIN: {car['vin']}\n📋 {car['plate']} ({car['plate_country']})\n"
-    # Имя и телефон клиента — только для админа
     if is_admin(update.effective_user.id):
         txt += f"👤 Клиент: <b>{car.get('client_name') or '—'}</b>\n📞 Телефон: <b>{car.get('client_phone') or '—'}</b>\n"
     txt += f"\n{fmt_services(svc)}"
@@ -529,6 +536,167 @@ async def del_confirm(update, context):
         context.user_data.clear()
     return ConversationHandler.END
 
+# ===================== РЕДАКТИРОВАНИЕ ОБСЛУЖИВАНИЯ =====================
+async def edit_start(update, context):
+    context.user_data.clear()
+    if not is_admin(update.effective_user.id): return ConversationHandler.END
+    cars = all_cars()
+    if not cars:
+        await update.message.reply_text("❌ Нет автомобилей.", reply_markup=admin_kb)
+        return ConversationHandler.END
+    txt = "✏️ Выберите ID авто:\n\n"
+    for c in cars:
+        txt += f"🆔 {c['id']} | {c['brand']} {c['model']} | {c['plate']}\n"
+    await update.message.reply_text(txt, reply_markup=cancel_kb)
+    return EDIT_SELECT_CAR
+
+async def edit_select_car(update, context):
+    if update.message.text == "❌ Отмена": return await cancel(update, context)
+    try:
+        cid = int(update.message.text.strip().replace(" ", ""))
+    except ValueError:
+        await update.message.reply_text("❌ Введите число (ID авто):")
+        return EDIT_SELECT_CAR
+    car = car_by_id(cid)
+    if not car:
+        await update.message.reply_text("❌ Автомобиль с таким ID не найден.")
+        return EDIT_SELECT_CAR
+    svcs = car_services(cid)
+    if not svcs:
+        await update.message.reply_text("📭 У этого авто нет записей обслуживания.", reply_markup=admin_kb)
+        context.user_data.clear()
+        return ConversationHandler.END
+    context.user_data['car_id'] = cid
+    txt = f"🚗 {car['brand']} {car['model']} ({car['plate']})\n\n📋 Записи обслуживания:\n\n"
+    for s in svcs:
+        txt += f"🆔 {s['id']} | 📅 {s['date']} | Пробег: {s['mileage']} км\n"
+        if s['other_work']: txt += f"    🔧 {s['other_work']}\n"
+        txt += "\n"
+    txt += "Введите ID записи для редактирования/удаления:"
+    await update.message.reply_text(txt, reply_markup=cancel_kb)
+    return EDIT_SELECT_SVC
+
+async def edit_select_svc(update, context):
+    if update.message.text == "❌ Отмена": return await cancel(update, context)
+    try:
+        sid = int(update.message.text.strip().replace(" ", ""))
+    except ValueError:
+        await update.message.reply_text("❌ Введите число (ID записи):")
+        return EDIT_SELECT_SVC
+    svc = service_by_id(sid)
+    if not svc:
+        await update.message.reply_text("❌ Запись с таким ID не найдена.")
+        return EDIT_SELECT_SVC
+    context.user_data['svc_id'] = sid
+    context.user_data['svc'] = svc
+    txt = (
+        f"📋 <b>Запись #{sid}</b>\n\n"
+        f"📅 Дата: <b>{svc['date']}</b>\n"
+        f"🔢 Пробег: <b>{svc['mileage']} км</b>\n"
+        f"🔧 Работы: <b>{svc['other_work'] or '—'}</b>\n"
+        f"👨‍🔧 Мастер: <b>{svc['master'] or '—'}</b>\n"
+        f"💰 Сумма: <b>{svc['total_amount'] or 0} ₽</b>\n"
+        f"📝 Рекомендации: <b>{svc['notes'] or '—'}</b>\n\n"
+        f"Что сделать?\n"
+        f"1 — ✏️ Изменить запись\n"
+        f"2 — 🗑 Удалить запись\n"
+        f"0 — ❌ Отмена"
+    )
+    await update.message.reply_text(txt, parse_mode="HTML", reply_markup=cancel_kb)
+    return EDIT_ACTION
+
+async def edit_action(update, context):
+    if update.message.text == "❌ Отмена": return await cancel(update, context)
+    act = update.message.text.strip()
+    if act == "0":
+        return await cancel(update, context)
+    if act == "2":
+        sid = context.user_data['svc_id']
+        conn = get_conn()
+        cur = conn.cursor()
+        try:
+            cur.execute("DELETE FROM services WHERE id=?", (sid,))
+            conn.commit()
+            await update.message.reply_text(f"✅ Запись #{sid} удалена.", reply_markup=admin_kb)
+        except Exception:
+            conn.rollback()
+            await update.message.reply_text("❌ Ошибка при удалении.", reply_markup=admin_kb)
+        finally:
+            cur.close()
+            conn.close()
+            context.user_data.clear()
+        return ConversationHandler.END
+    if act == "1":
+        await update.message.reply_text(
+            "Введите новые данные <b>одним сообщением</b> в формате Ключ=Значение\n"
+            "(можно указать только то, что хотите изменить):\n\n"
+            "<code>дата=15.03.2026\n"
+            "пробег=45000\n"
+            "работы=Замена масла\n"
+            "мастер=Иванов\n"
+            "сумма=5000\n"
+            "рекомендации=Проверить тормоза</code>",
+            parse_mode="HTML",
+            reply_markup=cancel_kb
+        )
+        return EDIT_FIELD
+    await update.message.reply_text("❌ Введите 1, 2 или 0:")
+    return EDIT_ACTION
+
+async def edit_field(update, context):
+    if update.message.text == "❌ Отмена": return await cancel(update, context)
+    sid = context.user_data['svc_id']
+    fields = {}
+    for line in update.message.text.strip().split('\n'):
+        if '=' in line:
+            k, v = line.split('=', 1)
+            k, v = k.strip().lower(), v.strip()
+            if k == 'дата':
+                for fmt in ["%d.%m.%Y", "%Y-%m-%d"]:
+                    try:
+                        d = datetime.strptime(v, fmt)
+                        fields['date'] = d.strftime("%Y-%m-%d")
+                        break
+                    except ValueError:
+                        continue
+            elif k == 'пробег':
+                try: fields['mileage'] = int(v.replace(" ", ""))
+                except: pass
+            elif k == 'работы': fields['other_work'] = v
+            elif k == 'мастер': fields['master'] = v
+            elif k == 'сумма':
+                try: fields['total_amount'] = float(v)
+                except: pass
+            elif k == 'рекомендации': fields['notes'] = v
+
+    if not fields:
+        await update.message.reply_text("❌ Не распознано ни одно поле. Попробуйте снова:")
+        return EDIT_FIELD
+
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        sets = []
+        vals = []
+        for k, v in fields.items():
+            sets.append(f"{k}=?")
+            vals.append(v)
+        vals.append(sid)
+        cur.execute(f"UPDATE services SET {', '.join(sets)} WHERE id=?", vals)
+        conn.commit()
+        await update.message.reply_text(
+            f"✅ Запись #{sid} обновлена.\nИзменено полей: {len(fields)}",
+            reply_markup=admin_kb
+        )
+    except Exception:
+        conn.rollback()
+        await update.message.reply_text("❌ Ошибка при сохранении.", reply_markup=admin_kb)
+    finally:
+        cur.close()
+        conn.close()
+        context.user_data.clear()
+    return ConversationHandler.END
+
 # ===================== ОТМЕНА =====================
 async def cancel(update, context):
     context.user_data.clear()
@@ -624,6 +792,24 @@ def main():
     app.add_handler(ConversationHandler(
         entry_points=[MessageHandler(filters.Regex("^🗑 Удалить автомобиль$"), del_start)],
         states={DEL_CAR: [MessageHandler(filters.TEXT & ~filters.COMMAND, del_confirm)]},
+        fallbacks=[
+            MessageHandler(filters.Regex("^❌ Отмена$"), cancel),
+            MessageHandler(filters.Regex("^➕ Добавить автомобиль$"), car_start),
+            MessageHandler(filters.Regex("^🔧 Добавить обслуживание$"), svc_start),
+            MessageHandler(filters.Regex("^📋 Все автомобили$"), menu_cars),
+        ],
+        allow_reentry=True
+    ))
+
+    # --- РЕДАКТИРОВАНИЕ ОБСЛУЖИВАНИЯ ---
+    app.add_handler(ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^✏️ Редактировать обслуживание$"), edit_start)],
+        states={
+            EDIT_SELECT_CAR: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_select_car)],
+            EDIT_SELECT_SVC: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_select_svc)],
+            EDIT_ACTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_action)],
+            EDIT_FIELD: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_field)],
+        },
         fallbacks=[
             MessageHandler(filters.Regex("^❌ Отмена$"), cancel),
             MessageHandler(filters.Regex("^➕ Добавить автомобиль$"), car_start),
