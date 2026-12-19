@@ -95,6 +95,10 @@ def plate_country(p):
     if re.match(r'^\d{2}[A-Z]{2}\d{3}$', p): return "Армения"
     return "РФ"
 
+def normalize_phone(p):
+    """Оставляем только цифры"""
+    return re.sub(r'\D', '', p or '')
+
 def find_car(q):
     q = re.sub(r'\s+', '', q.upper())
     conn = get_conn()
@@ -103,6 +107,31 @@ def find_car(q):
     row = cur.fetchone()
     conn.close()
     return dict(row) if row else None
+
+def find_cars_by_name(q):
+    q = q.strip().lower()
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM cars WHERE LOWER(client_name) LIKE ? ORDER BY id DESC", (f"%{q}%",))
+    rows = cur.fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+def find_cars_by_phone(q):
+    digits = normalize_phone(q)
+    if not digits:
+        return []
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM cars ORDER BY id DESC")
+    rows = cur.fetchall()
+    conn.close()
+    res = []
+    for r in rows:
+        r = dict(r)
+        if digits in normalize_phone(r.get('client_phone', '')):
+            res.append(r)
+    return res
 
 def car_services(cid):
     conn = get_conn()
@@ -282,45 +311,97 @@ async def export_db(update, context):
 # ===================== ЗАПРОС ИСТОРИИ =====================
 async def query_start(update, context):
     context.user_data.clear()
-    await update.message.reply_text("Введите VIN или госномер:", reply_markup=cancel_kb)
+    if is_admin(update.effective_user.id):
+        await update.message.reply_text(
+            "Введите VIN, госномер, имя или телефон клиента:",
+            reply_markup=cancel_kb
+        )
+    else:
+        await update.message.reply_text("Введите VIN или госномер:", reply_markup=cancel_kb)
     return QUERY
+
+def format_car_card(car, show_client=True):
+    svc = car_services(car['id'])
+    txt = f"🚗 <b>{car['brand']} {car['model']} ({car['year']})</b>\n📌 VIN: {car['vin']}\n📋 {car['plate']} ({car['plate_country']})\n"
+    if show_client:
+        txt += f"👤 Клиент: <b>{car.get('client_name') or '—'}</b>\n📞 Телефон: <b>{car.get('client_phone') or '—'}</b>\n"
+    txt += f"\n{fmt_services(svc)}"
+    return txt
 
 async def query_process(update, context):
     if update.message.text == "❌ Отмена": return await cancel(update, context)
 
     text = update.message.text.strip()
+    uid = update.effective_user.id
+    admin = is_admin(uid)
 
-    if is_admin(update.effective_user.id) and text.isdigit() and 'cars_list' in context.user_data:
-        cars_list = context.user_data['cars_list']
-        idx = int(text)
-        if 1 <= idx <= len(cars_list):
-            car = car_by_id(cars_list[idx - 1])
-            if car:
-                svc = car_services(car['id'])
-                txt = (
-                    f"🚗 <b>{car['brand']} {car['model']} ({car['year']})</b>\n"
-                    f"📌 VIN: {car['vin']}\n"
-                    f"📋 {car['plate']} ({car['plate_country']})\n"
-                    f"👤 Клиент: <b>{car.get('client_name') or '—'}</b>\n"
-                    f"📞 Телефон: <b>{car.get('client_phone') or '—'}</b>\n\n"
-                    f"{fmt_services(svc)}"
-                )
-                await update.message.reply_text(txt, parse_mode="HTML", reply_markup=admin_kb)
-                context.user_data.pop('cars_list', None)
-                return ConversationHandler.END
+    # 1. Цифра из ранее показанного списка (Все автомобили / результаты поиска)
+    if admin and text.isdigit():
+        list_key = None
+        if 'cars_list' in context.user_data:
+            list_key = 'cars_list'
+        elif 'search_list' in context.user_data:
+            list_key = 'search_list'
+        if list_key:
+            lst = context.user_data[list_key]
+            idx = int(text)
+            if 1 <= idx <= len(lst):
+                car = car_by_id(lst[idx - 1])
+                if car:
+                    await update.message.reply_text(
+                        format_car_card(car, show_client=True),
+                        parse_mode="HTML",
+                        reply_markup=admin_kb
+                    )
+                    context.user_data.pop(list_key, None)
+                    return ConversationHandler.END
 
+    # 2. Точный поиск по VIN/номеру
     car = find_car(text)
-    if not car:
-        await update.message.reply_text("❌ Не найдено.", reply_markup=cancel_kb)
-        return QUERY
-    svc = car_services(car['id'])
-    txt = f"🚗 <b>{car['brand']} {car['model']} ({car['year']})</b>\n📌 VIN: {car['vin']}\n📋 {car['plate']} ({car['plate_country']})\n"
-    if is_admin(update.effective_user.id):
-        txt += f"👤 Клиент: <b>{car.get('client_name') or '—'}</b>\n📞 Телефон: <b>{car.get('client_phone') or '—'}</b>\n"
-    txt += f"\n{fmt_services(svc)}"
-    kb = admin_kb if is_admin(update.effective_user.id) else main_kb
-    await update.message.reply_text(txt, parse_mode="HTML", reply_markup=kb)
-    return ConversationHandler.END
+    if car:
+        await update.message.reply_text(
+            format_car_card(car, show_client=admin),
+            parse_mode="HTML",
+            reply_markup=admin_kb if admin else main_kb
+        )
+        return ConversationHandler.END
+
+    # 3. Только для админа: поиск по имени и телефону
+    if admin:
+        results = []
+        # Если в строке есть цифры — пробуем телефон
+        if re.search(r'\d', text) and not re.search(r'[А-Яа-яA-Za-z]', text):
+            results = find_cars_by_phone(text)
+        else:
+            results = find_cars_by_name(text)
+            # Если по имени пусто, попробуем ещё и телефон (на случай смешанного ввода)
+            if not results:
+                phone_results = find_cars_by_phone(text)
+                if phone_results:
+                    results = phone_results
+
+        if results:
+            if len(results) == 1:
+                await update.message.reply_text(
+                    format_car_card(results[0], show_client=True),
+                    parse_mode="HTML",
+                    reply_markup=admin_kb
+                )
+                return ConversationHandler.END
+            # Несколько — показываем нумерованный список
+            txt = f"🔎 Найдено: <b>{len(results)}</b>\n\n"
+            for i, c in enumerate(results, 1):
+                txt += (
+                    f"<b>{i}.</b> {c['brand']} {c['model']} | {c['plate']}\n"
+                    f"👤 {c.get('client_name') or '—'} | 📞 {c.get('client_phone') or '—'}\n"
+                )
+            txt += "\nОтправьте <b>цифру</b> — открою историю."
+            await update.message.reply_text(txt, parse_mode="HTML", reply_markup=cancel_kb)
+            context.user_data['search_list'] = [c['id'] for c in results]
+            return QUERY
+
+    await update.message.reply_text("❌ Не найдено.", reply_markup=cancel_kb)
+    return QUERY
 
 # ===================== ДОБАВЛЕНИЕ АВТО =====================
 async def car_start(update, context):
