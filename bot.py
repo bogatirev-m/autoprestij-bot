@@ -212,14 +212,21 @@ async def admin_cmd(update, context):
 # ===================== МЕНЮ =====================
 async def menu_cars(update, context):
     context.user_data.clear()
+    if not is_admin(update.effective_user.id): return
     cars = all_cars()
     if not cars:
         await update.message.reply_text("📭 База пуста.", reply_markup=admin_kb)
         return
     txt = "📋 <b>Автомобили:</b>\n\n"
-    for c in cars:
-        txt += f"🆔 {c['id']} | {c['brand']} {c['model']} | {c['plate']}\n"
+    for i, c in enumerate(cars, 1):
+        txt += (
+            f"<b>{i}.</b> {c['brand']} {c['model']} | {c['plate']}\n"
+            f"👤 {c.get('client_name') or '—'} | 📞 {c.get('client_phone') or '—'}\n"
+        )
+    txt += "\nОтправьте <b>цифру</b> — открою историю обслуживания этого авто."
     await update.message.reply_text(txt, parse_mode="HTML", reply_markup=admin_kb)
+    context.user_data['cars_list'] = [c['id'] for c in cars]
+    return QUERY
 
 async def menu_about(update, context):
     context.user_data.clear()
@@ -271,7 +278,31 @@ async def query_start(update, context):
 
 async def query_process(update, context):
     if update.message.text == "❌ Отмена": return await cancel(update, context)
-    car = find_car(update.message.text.strip())
+
+    text = update.message.text.strip()
+
+    # Цифра из списка "Все автомобили"
+    if is_admin(update.effective_user.id) and text.isdigit() and 'cars_list' in context.user_data:
+        cars_list = context.user_data['cars_list']
+        idx = int(text)
+        if 1 <= idx <= len(cars_list):
+            car = car_by_id(cars_list[idx - 1])
+            if car:
+                svc = car_services(car['id'])
+                txt = (
+                    f"🚗 <b>{car['brand']} {car['model']} ({car['year']})</b>\n"
+                    f"📌 VIN: {car['vin']}\n"
+                    f"📋 {car['plate']} ({car['plate_country']})\n"
+                    f"👤 Клиент: <b>{car.get('client_name') or '—'}</b>\n"
+                    f"📞 Телефон: <b>{car.get('client_phone') or '—'}</b>\n\n"
+                    f"{fmt_services(svc)}"
+                )
+                await update.message.reply_text(txt, parse_mode="HTML", reply_markup=admin_kb)
+                context.user_data.pop('cars_list', None)
+                return ConversationHandler.END
+
+    # Обычный поиск
+    car = find_car(text)
     if not car:
         await update.message.reply_text("❌ Не найдено.", reply_markup=cancel_kb)
         return QUERY
@@ -738,14 +769,16 @@ def main():
 
     # --- ЗАПРОС ИСТОРИИ ---
     app.add_handler(ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex("^🔍 Найти авто$"), query_start),
-                      MessageHandler(filters.Regex("^🔍 Запросить историю$"), query_start)],
+        entry_points=[
+            MessageHandler(filters.Regex("^🔍 Найти авто$"), query_start),
+            MessageHandler(filters.Regex("^🔍 Запросить историю$"), query_start),
+            MessageHandler(filters.Regex("^📋 Все автомобили$"), menu_cars),
+        ],
         states={QUERY: [MessageHandler(filters.TEXT & ~filters.COMMAND, query_process)]},
         fallbacks=[
             MessageHandler(filters.Regex("^❌ Отмена$"), cancel),
             MessageHandler(filters.Regex("^➕ Добавить автомобиль$"), car_start),
             MessageHandler(filters.Regex("^🔧 Добавить обслуживание$"), svc_start),
-            MessageHandler(filters.Regex("^📋 Все автомобили$"), menu_cars),
             MessageHandler(filters.Regex("^🗑 Удалить автомобиль$"), del_start),
         ],
         allow_reentry=True
@@ -796,7 +829,6 @@ def main():
             MessageHandler(filters.Regex("^❌ Отмена$"), cancel),
             MessageHandler(filters.Regex("^➕ Добавить автомобиль$"), car_start),
             MessageHandler(filters.Regex("^🔧 Добавить обслуживание$"), svc_start),
-            MessageHandler(filters.Regex("^📋 Все автомобили$"), menu_cars),
         ],
         allow_reentry=True
     ))
@@ -819,7 +851,6 @@ def main():
         allow_reentry=True
     ))
 
-    app.add_handler(MessageHandler(filters.Regex("^📋 Все автомобили$"), menu_cars))
     app.add_handler(MessageHandler(filters.Regex("^💾 Экспорт базы$"), export_db))
     app.add_handler(MessageHandler(filters.Regex("^ℹ️ О сервисе$"), menu_about))
     app.add_handler(MessageHandler(filters.Regex("^📞 Контакты$"), menu_contacts))
