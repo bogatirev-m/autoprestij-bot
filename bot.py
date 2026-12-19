@@ -109,13 +109,22 @@ def find_car(q):
     return dict(row) if row else None
 
 def find_cars_by_name(q):
-    q = q.strip().lower()
+    """Пуленепробиваемый поиск: убираем всё, кроме букв и цифр, сравниваем в Python"""
+    q_norm = re.sub(r'[^a-zа-яё0-9]', '', (q or '').strip().lower(), flags=re.IGNORECASE)
+    if not q_norm:
+        return []
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("SELECT * FROM cars WHERE LOWER(client_name) LIKE ? ORDER BY id DESC", (f"%{q}%",))
+    cur.execute("SELECT * FROM cars ORDER BY id DESC")
     rows = cur.fetchall()
     conn.close()
-    return [dict(r) for r in rows]
+    res = []
+    for r in rows:
+        r = dict(r)
+        name_norm = re.sub(r'[^a-zа-яё0-9]', '', (r.get('client_name') or '').lower(), flags=re.IGNORECASE)
+        if q_norm in name_norm:
+            res.append(r)
+    return res
 
 def find_cars_by_phone(q):
     digits = normalize_phone(q)
@@ -369,12 +378,10 @@ async def query_process(update, context):
     # 3. Только для админа: поиск по имени и телефону
     if admin:
         results = []
-        # Если в строке есть цифры — пробуем телефон
         if re.search(r'\d', text) and not re.search(r'[А-Яа-яA-Za-z]', text):
             results = find_cars_by_phone(text)
         else:
             results = find_cars_by_name(text)
-            # Если по имени пусто, попробуем ещё и телефон (на случай смешанного ввода)
             if not results:
                 phone_results = find_cars_by_phone(text)
                 if phone_results:
@@ -388,7 +395,6 @@ async def query_process(update, context):
                     reply_markup=admin_kb
                 )
                 return ConversationHandler.END
-            # Несколько — показываем нумерованный список
             txt = f"🔎 Найдено: <b>{len(results)}</b>\n\n"
             for i, c in enumerate(results, 1):
                 txt += (
