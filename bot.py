@@ -71,7 +71,7 @@ main_kb = ReplyKeyboardMarkup([
 admin_kb = ReplyKeyboardMarkup([
     ["➕ Добавить автомобиль", "🔧 Добавить обслуживание"],
     ["📋 Все автомобили", "🔍 Найти авто"],
-    ["✏️ Редактировать обслуживание"],
+    ["✏️ Редактировать обслуживание", "⏰ Напоминания"],
     ["🗑 Удалить автомобиль"],
     ["💾 Экспорт базы"],
     ["❌ Выйти из админки"]
@@ -82,7 +82,8 @@ cancel_kb = ReplyKeyboardMarkup([["❌ Отмена"]], resize_keyboard=True)
 # ===================== СОСТОЯНИЯ =====================
 (QUERY, CAR_VIN, CAR_PLATE, CAR_BRAND, CAR_MODEL, CAR_YEAR,
  CAR_NAME, CAR_PHONE, SVC_SELECT, SVC_DATE, SVC_MILEAGE, SVC_DETAILS,
- DEL_CAR, EDIT_SELECT_CAR, EDIT_SELECT_SVC, EDIT_ACTION, EDIT_FIELD) = range(17)
+ DEL_CAR, EDIT_SELECT_CAR, EDIT_SELECT_SVC, EDIT_ACTION, EDIT_FIELD,
+ REM_SELECT) = range(18)
 
 # ===================== ФУНКЦИИ =====================
 def is_admin(uid): return uid in ADMIN_IDS
@@ -134,6 +135,14 @@ def service_by_id(sid):
     row = cur.fetchone()
     conn.close()
     return dict(row) if row else None
+
+def active_reminders():
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM reminders WHERE sent=0 ORDER BY remind_at ASC")
+    rows = cur.fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 def fmt_services(rows):
     if not rows: return "📭 История обслуживания пуста"
@@ -281,7 +290,6 @@ async def query_process(update, context):
 
     text = update.message.text.strip()
 
-    # Цифра из списка "Все автомобили"
     if is_admin(update.effective_user.id) and text.isdigit() and 'cars_list' in context.user_data:
         cars_list = context.user_data['cars_list']
         idx = int(text)
@@ -301,7 +309,6 @@ async def query_process(update, context):
                 context.user_data.pop('cars_list', None)
                 return ConversationHandler.END
 
-    # Обычный поиск
     car = find_car(text)
     if not car:
         await update.message.reply_text("❌ Не найдено.", reply_markup=cancel_kb)
@@ -728,6 +735,56 @@ async def edit_field(update, context):
         context.user_data.clear()
     return ConversationHandler.END
 
+# ===================== НАПОМИНАНИЯ =====================
+async def reminders_start(update, context):
+    context.user_data.clear()
+    if not is_admin(update.effective_user.id): return ConversationHandler.END
+    rems = active_reminders()
+    if not rems:
+        await update.message.reply_text("📭 Активных напоминаний нет.", reply_markup=admin_kb)
+        return ConversationHandler.END
+    txt = "⏰ <b>Активные напоминания:</b>\n\n"
+    for i, r in enumerate(rems, 1):
+        txt += (
+            f"<b>{i}.</b> 📅 {r['remind_at']}\n"
+            f"🚗 {r['car_info']}\n"
+            f"👤 {r.get('client_name') or '—'} | 📞 {r.get('client_phone') or '—'}\n"
+            f"🔧 {r['work'] or '—'}\n\n"
+        )
+    txt += "Отправьте <b>номер</b>, чтобы отменить напоминание, или <b>0</b> — назад."
+    await update.message.reply_text(txt, parse_mode="HTML", reply_markup=cancel_kb)
+    context.user_data['rem_list'] = [r['id'] for r in rems]
+    return REM_SELECT
+
+async def reminders_select(update, context):
+    if update.message.text == "❌ Отмена": return await cancel(update, context)
+    text = update.message.text.strip()
+    if text == "0":
+        return await cancel(update, context)
+    if not text.isdigit():
+        await update.message.reply_text("❌ Введите номер или 0:")
+        return REM_SELECT
+    idx = int(text)
+    rem_list = context.user_data.get('rem_list', [])
+    if not (1 <= idx <= len(rem_list)):
+        await update.message.reply_text("❌ Нет напоминания с таким номером.")
+        return REM_SELECT
+    rid = rem_list[idx - 1]
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM reminders WHERE id=?", (rid,))
+        conn.commit()
+        await update.message.reply_text(f"✅ Напоминание №{idx} отменено.", reply_markup=admin_kb)
+    except Exception:
+        conn.rollback()
+        await update.message.reply_text("❌ Ошибка при отмене.", reply_markup=admin_kb)
+    finally:
+        cur.close()
+        conn.close()
+        context.user_data.clear()
+    return ConversationHandler.END
+
 # ===================== ОТМЕНА =====================
 async def cancel(update, context):
     context.user_data.clear()
@@ -842,6 +899,19 @@ def main():
             EDIT_ACTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_action)],
             EDIT_FIELD: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_field)],
         },
+        fallbacks=[
+            MessageHandler(filters.Regex("^❌ Отмена$"), cancel),
+            MessageHandler(filters.Regex("^➕ Добавить автомобиль$"), car_start),
+            MessageHandler(filters.Regex("^🔧 Добавить обслуживание$"), svc_start),
+            MessageHandler(filters.Regex("^📋 Все автомобили$"), menu_cars),
+        ],
+        allow_reentry=True
+    ))
+
+    # --- НАПОМИНАНИЯ ---
+    app.add_handler(ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^⏰ Напоминания$"), reminders_start)],
+        states={REM_SELECT: [MessageHandler(filters.TEXT & ~filters.COMMAND, reminders_select)]},
         fallbacks=[
             MessageHandler(filters.Regex("^❌ Отмена$"), cancel),
             MessageHandler(filters.Regex("^➕ Добавить автомобиль$"), car_start),
