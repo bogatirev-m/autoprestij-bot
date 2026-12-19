@@ -230,9 +230,10 @@ async def menu_about(update, context):
 async def menu_contacts(update, context):
     context.user_data.clear()
     kb = admin_kb if is_admin(update.effective_user.id) else main_kb
+    address_url = "https://yandex.ru/maps/?text=Магадан%2C%20Марчеканский%20переулок%2C%202Б"
     await update.message.reply_text(
         "📞 <b>Телефон:</b> +7 (922) 679-08-27\n"
-        "📍 <b>Адрес:</b> г.Магадан Марчеканский переулок, 2Б\n"
+        f"📍 <b>Адрес:</b> <a href='{address_url}'>г. Магадан, Марчеканский переулок, 2Б</a>\n"
         "🕐 <b>Режим работы:</b> Пн–Чт, Сб–Вс (Пятница — выходной)\n"
         "💬 <b>WhatsApp:</b> <a href='https://wa.me/79226790827'>Написать в WhatsApp</a>",
         parse_mode="HTML",
