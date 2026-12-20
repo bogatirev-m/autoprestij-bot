@@ -71,9 +71,9 @@ main_kb = ReplyKeyboardMarkup([
 admin_kb = ReplyKeyboardMarkup([
     ["➕ Добавить автомобиль", "🔧 Добавить обслуживание"],
     ["📋 Все автомобили", "🔍 Найти авто"],
-    ["✏️ Редактировать обслуживание", "⏰ Напоминания"],
-    ["📊 Статистика", "🗑 Удалить автомобиль"],
-    ["💾 Экспорт базы"],
+    ["✏️ Редактировать авто", "✏️ Редактировать обслуживание"],
+    ["⏰ Напоминания", "📊 Статистика"],
+    ["🗑 Удалить автомобиль", "💾 Экспорт базы"],
     ["❌ Выйти из админки"]
 ], resize_keyboard=True)
 
@@ -83,7 +83,7 @@ cancel_kb = ReplyKeyboardMarkup([["❌ Отмена"]], resize_keyboard=True)
 (QUERY, CAR_VIN, CAR_PLATE, CAR_BRAND, CAR_MODEL, CAR_YEAR,
  CAR_NAME, CAR_PHONE, SVC_SELECT, SVC_DATE, SVC_MILEAGE, SVC_DETAILS,
  DEL_CAR, EDIT_SELECT_CAR, EDIT_SELECT_SVC, EDIT_ACTION, EDIT_FIELD,
- REM_SELECT) = range(18)
+ REM_SELECT, EDIT_CAR_SELECT, EDIT_CAR_FIELD) = range(20)
 
 # ===================== ФУНКЦИИ =====================
 def is_admin(uid): return uid in ADMIN_IDS
@@ -736,6 +736,106 @@ async def del_confirm(update, context):
         context.user_data.clear()
     return ConversationHandler.END
 
+# ===================== РЕДАКТИРОВАНИЕ АВТО =====================
+async def edit_car_start(update, context):
+    context.user_data.clear()
+    if not is_admin(update.effective_user.id): return ConversationHandler.END
+    cars = all_cars()
+    if not cars:
+        await update.message.reply_text("❌ Нет автомобилей.", reply_markup=admin_kb)
+        return ConversationHandler.END
+    txt = "✏️ Выберите ID авто для редактирования:\n\n"
+    for c in cars:
+        txt += f"🆔 {c['id']} | {c['brand']} {c['model']} | {c['plate']}\n"
+    await update.message.reply_text(txt, reply_markup=cancel_kb)
+    return EDIT_CAR_SELECT
+
+async def edit_car_select(update, context):
+    if update.message.text == "❌ Отмена": return await cancel(update, context)
+    try:
+        cid = int(update.message.text.strip().replace(" ", ""))
+    except ValueError:
+        await update.message.reply_text("❌ Введите число (ID авто):")
+        return EDIT_CAR_SELECT
+    car = car_by_id(cid)
+    if not car:
+        await update.message.reply_text("❌ Автомобиль с таким ID не найден.")
+        return EDIT_CAR_SELECT
+    context.user_data['edit_car_id'] = cid
+    context.user_data['edit_car'] = car
+    txt = (
+        f"🚗 <b>{car['brand']} {car['model']} ({car['year']})</b>\n\n"
+        f"📌 VIN: <code>{car['vin']}</code>\n"
+        f"📋 Госномер: <b>{car['plate']}</b> ({car['plate_country']})\n"
+        f"🏷 Марка: <b>{car['brand'] or '—'}</b>\n"
+        f"🚙 Модель: <b>{car['model'] or '—'}</b>\n"
+        f"📅 Год: <b>{car['year'] or '—'}</b>\n"
+        f"👤 Клиент: <b>{car.get('client_name') or '—'}</b>\n"
+        f"📞 Телефон: <b>{car.get('client_phone') or '—'}</b>\n\n"
+        f"Введите новые данные в формате Ключ=Значение (можно несколько строк):\n\n"
+        f"<code>марка=Toyota\n"
+        f"модель=Camry\n"
+        f"год=2023\n"
+        f"имя=Иван Иванов\n"
+        f"телефон=79226790827\n"
+        f"номер=А123БВ177\n"
+        f"vin=XW8ZZZ61Z...</code>\n\n"
+        f"Указывайте только то, что нужно изменить."
+    )
+    await update.message.reply_text(txt, parse_mode="HTML", reply_markup=cancel_kb)
+    return EDIT_CAR_FIELD
+
+async def edit_car_field(update, context):
+    if update.message.text == "❌ Отмена": return await cancel(update, context)
+    cid = context.user_data['edit_car_id']
+    fields = {}
+    for line in update.message.text.strip().split('\n'):
+        if '=' in line:
+            k, v = line.split('=', 1)
+            k, v = k.strip().lower(), v.strip()
+            if k == 'марка': fields['brand'] = v
+            elif k == 'модель': fields['model'] = v
+            elif k == 'год':
+                try: fields['year'] = int(v)
+                except: pass
+            elif k == 'имя': fields['client_name'] = v
+            elif k == 'телефон': fields['client_phone'] = v
+            elif k == 'номер':
+                fields['plate'] = v.upper()
+                fields['plate_country'] = plate_country(v)
+            elif k == 'vin': fields['vin'] = re.sub(r'\s+', '', v.upper())
+
+    if not fields:
+        await update.message.reply_text("❌ Не распознано ни одно поле. Попробуйте снова:")
+        return EDIT_CAR_FIELD
+
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        sets = []
+        vals = []
+        for k, v in fields.items():
+            sets.append(f"{k}=?")
+            vals.append(v)
+        vals.append(cid)
+        cur.execute(f"UPDATE cars SET {', '.join(sets)} WHERE id=?", vals)
+        conn.commit()
+        await update.message.reply_text(
+            f"✅ Автомобиль #{cid} обновлён.\nИзменено полей: {len(fields)}",
+            reply_markup=admin_kb
+        )
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        await update.message.reply_text("❌ Такой VIN или номер уже существует у другого авто.", reply_markup=admin_kb)
+    except Exception:
+        conn.rollback()
+        await update.message.reply_text("❌ Ошибка при сохранении.", reply_markup=admin_kb)
+    finally:
+        cur.close()
+        conn.close()
+        context.user_data.clear()
+    return ConversationHandler.END
+
 # ===================== РЕДАКТИРОВАНИЕ ОБСЛУЖИВАНИЯ =====================
 async def edit_start(update, context):
     context.user_data.clear()
@@ -1049,6 +1149,22 @@ def main():
             MessageHandler(filters.Regex("^❌ Отмена$"), cancel),
             MessageHandler(filters.Regex("^➕ Добавить автомобиль$"), car_start),
             MessageHandler(filters.Regex("^🔧 Добавить обслуживание$"), svc_start),
+        ],
+        allow_reentry=True
+    ))
+
+    # --- РЕДАКТИРОВАНИЕ АВТО ---
+    app.add_handler(ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^✏️ Редактировать авто$"), edit_car_start)],
+        states={
+            EDIT_CAR_SELECT: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_car_select)],
+            EDIT_CAR_FIELD: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_car_field)],
+        },
+        fallbacks=[
+            MessageHandler(filters.Regex("^❌ Отмена$"), cancel),
+            MessageHandler(filters.Regex("^➕ Добавить автомобиль$"), car_start),
+            MessageHandler(filters.Regex("^🔧 Добавить обслуживание$"), svc_start),
+            MessageHandler(filters.Regex("^📋 Все автомобили$"), menu_cars),
         ],
         allow_reentry=True
     ))
