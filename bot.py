@@ -74,7 +74,7 @@ admin_kb = ReplyKeyboardMarkup([
     ["✏️ Редактировать авто", "✏️ Редактировать обслуживание"],
     ["⏰ Напоминания", "📊 Статистика"],
     ["🗑 Удалить автомобиль", "💾 Экспорт базы"],
-    ["❌ Выйти из админки"]
+    ["📤 Экспорт CSV", "❌ Выйти из админки"]
 ], resize_keyboard=True)
 
 cancel_kb = ReplyKeyboardMarkup([["❌ Отмена"]], resize_keyboard=True)
@@ -355,6 +355,60 @@ async def export_db(update, context):
         await update.message.reply_document(document=open(DB_FILE, 'rb'), filename="autoservice.db")
     else:
         await update.message.reply_text("❌ Файл базы не найден.")
+
+# ===================== ЭКСПОРТ CSV =====================
+async def export_csv(update, context):
+    context.user_data.clear()
+    if not is_admin(update.effective_user.id): return
+    import csv
+    import io
+    import os
+
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM cars ORDER BY id ASC")
+        cars = [dict(r) for r in cur.fetchall()]
+    finally:
+        cur.close()
+        conn.close()
+
+    if not cars:
+        await update.message.reply_text("📭 База пуста — нечего экспортировать.", reply_markup=admin_kb)
+        return
+
+    buf = io.StringIO()
+    buf.write('\ufeff')  # BOM для Excel
+    writer = csv.writer(buf, delimiter=';')
+    writer.writerow([
+        "ID авто", "VIN", "Госномер", "Страна", "Марка", "Модель", "Год",
+        "Клиент", "Телефон",
+        "Дата обслуживания", "Пробег", "Работы", "Мастер", "Сумма", "Рекомендации"
+    ])
+
+    for c in cars:
+        svcs = car_services(c['id'])
+        if svcs:
+            for s in svcs:
+                writer.writerow([
+                    c['id'], c['vin'], c['plate'], c['plate_country'],
+                    c['brand'], c['model'], c['year'],
+                    c.get('client_name') or '', c.get('client_phone') or '',
+                    s['date'], s['mileage'], s['other_work'] or '',
+                    s['master'] or '', s['total_amount'] or 0, s['notes'] or ''
+                ])
+        else:
+            writer.writerow([
+                c['id'], c['vin'], c['plate'], c['plate_country'],
+                c['brand'], c['model'], c['year'],
+                c.get('client_name') or '', c.get('client_phone') or '',
+                "", "", "", "", "", ""
+            ])
+
+    data = buf.getvalue().encode('utf-8')
+    bio = io.BytesIO(data)
+    bio.name = "autoservice.csv"
+    await update.message.reply_document(document=bio, filename="autoservice.csv", caption="📤 CSV-экспорт базы")
 
 # ===================== СТАТИСТИКА =====================
 async def stats_cmd(update, context):
@@ -1202,6 +1256,7 @@ def main():
 
     app.add_handler(MessageHandler(filters.Regex("^📊 Статистика$"), stats_cmd))
     app.add_handler(MessageHandler(filters.Regex("^💾 Экспорт базы$"), export_db))
+    app.add_handler(MessageHandler(filters.Regex("^📤 Экспорт CSV$"), export_csv))
     app.add_handler(MessageHandler(filters.Regex("^ℹ️ О сервисе$"), menu_about))
     app.add_handler(MessageHandler(filters.Regex("^📞 Контакты$"), menu_contacts))
     app.add_handler(MessageHandler(filters.Regex("^❌ Выйти из админки$"), menu_exit))
