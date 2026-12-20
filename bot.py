@@ -72,7 +72,7 @@ admin_kb = ReplyKeyboardMarkup([
     ["➕ Добавить автомобиль", "🔧 Добавить обслуживание"],
     ["📋 Все автомобили", "🔍 Найти авто"],
     ["✏️ Редактировать обслуживание", "⏰ Напоминания"],
-    ["🗑 Удалить автомобиль"],
+    ["📊 Статистика", "🗑 Удалить автомобиль"],
     ["💾 Экспорт базы"],
     ["❌ Выйти из админки"]
 ], resize_keyboard=True)
@@ -243,6 +243,45 @@ def reminder_worker():
             print(f"Reminder worker error: {e}")
         time.sleep(30)
 
+# ===================== ЕЖЕНЕДЕЛЬНЫЙ АВТОЭКСПОРТ =====================
+def send_db_to_admins():
+    """Отправляет файл базы всем админам"""
+    import os
+    import httpx
+    if not os.path.exists(DB_FILE):
+        print("Auto-export: файл базы не найден")
+        return
+    for admin_id in ADMIN_IDS:
+        try:
+            with open(DB_FILE, 'rb') as f:
+                httpx.post(
+                    f"https://api.telegram.org/bot{TOKEN}/sendDocument",
+                    data={"chat_id": admin_id, "caption": "📦 Еженедельный автоэкспорт базы"},
+                    files={"document": ("autoservice.db", f, "application/octet-stream")},
+                    timeout=60
+                )
+        except Exception as e:
+            print(f"Auto-export error for {admin_id}: {e}")
+
+def weekly_export_worker():
+    import time
+    # Тестовый экспорт через 15 секунд после запуска
+    time.sleep(15)
+    try:
+        send_db_to_admins()
+        print("Auto-export: тестовый экспорт выполнен")
+    except Exception as e:
+        print(f"Auto-export test error: {e}")
+
+    # Дальше — раз в 7 дней
+    while True:
+        time.sleep(7 * 24 * 60 * 60)
+        try:
+            send_db_to_admins()
+            print("Auto-export: база отправлена админам")
+        except Exception as e:
+            print(f"Weekly export worker error: {e}")
+
 # ===================== СТАРТ =====================
 async def start(update, context):
     context.user_data.clear()
@@ -317,6 +356,45 @@ async def export_db(update, context):
     else:
         await update.message.reply_text("❌ Файл базы не найден.")
 
+# ===================== СТАТИСТИКА =====================
+async def stats_cmd(update, context):
+    context.user_data.clear()
+    if not is_admin(update.effective_user.id): return
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT COUNT(*) AS c FROM cars")
+        cars_count = cur.fetchone()['c']
+
+        cur.execute("SELECT COUNT(*) AS c, COALESCE(SUM(total_amount), 0) AS s FROM services")
+        row = cur.fetchone()
+        svc_count = row['c']
+        svc_sum = row['s'] or 0
+
+        month_prefix = datetime.now().strftime("%Y-%m")
+        cur.execute("SELECT COUNT(*) AS c, COALESCE(SUM(total_amount), 0) AS s FROM services WHERE date LIKE ?", (month_prefix + "%",))
+        row = cur.fetchone()
+        month_count = row['c']
+        month_sum = row['s'] or 0
+
+        rems = active_reminders()
+        rem_count = len(rems)
+        next_rem = rems[0]['remind_at'] if rems else None
+    finally:
+        cur.close()
+        conn.close()
+
+    txt = "📊 <b>Статистика</b>\n\n"
+    txt += f"🚗 Автомобилей в базе: <b>{cars_count}</b>\n"
+    txt += f"🔧 Записей обслуживания: <b>{svc_count}</b>\n"
+    txt += f"💰 Общая сумма: <b>{svc_sum:,.0f} ₽</b>\n\n".replace(',', ' ')
+    txt += f"📅 За {month_prefix}: <b>{month_count}</b> обсл. на <b>{month_sum:,.0f} ₽</b>\n\n".replace(',', ' ')
+    txt += f"⏰ Активных напоминаний: <b>{rem_count}</b>\n"
+    if next_rem:
+        txt += f"   ближайшее: <b>{next_rem}</b>\n"
+
+    await update.message.reply_text(txt, parse_mode="HTML", reply_markup=admin_kb)
+
 # ===================== ЗАПРОС ИСТОРИИ =====================
 async def query_start(update, context):
     context.user_data.clear()
@@ -344,7 +422,6 @@ async def query_process(update, context):
     uid = update.effective_user.id
     admin = is_admin(uid)
 
-    # 1. Цифра из ранее показанного списка (Все автомобили / результаты поиска)
     if admin and text.isdigit():
         list_key = None
         if 'cars_list' in context.user_data:
@@ -365,7 +442,6 @@ async def query_process(update, context):
                     context.user_data.pop(list_key, None)
                     return ConversationHandler.END
 
-    # 2. Точный поиск по VIN/номеру
     car = find_car(text)
     if car:
         await update.message.reply_text(
@@ -375,7 +451,6 @@ async def query_process(update, context):
         )
         return ConversationHandler.END
 
-    # 3. Только для админа: поиск по имени и телефону
     if admin:
         results = []
         if re.search(r'\d', text) and not re.search(r'[А-Яа-яA-Za-z]', text):
@@ -905,6 +980,7 @@ def main():
 
     threading.Thread(target=run_flask, daemon=True).start()
     threading.Thread(target=reminder_worker, daemon=True).start()
+    threading.Thread(target=weekly_export_worker, daemon=True).start()
 
     app = Application.builder().token(TOKEN).build()
 
@@ -1008,6 +1084,7 @@ def main():
         allow_reentry=True
     ))
 
+    app.add_handler(MessageHandler(filters.Regex("^📊 Статистика$"), stats_cmd))
     app.add_handler(MessageHandler(filters.Regex("^💾 Экспорт базы$"), export_db))
     app.add_handler(MessageHandler(filters.Regex("^ℹ️ О сервисе$"), menu_about))
     app.add_handler(MessageHandler(filters.Regex("^📞 Контакты$"), menu_contacts))
